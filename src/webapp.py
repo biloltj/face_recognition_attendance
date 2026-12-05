@@ -4,18 +4,23 @@
 
 from __future__ import annotations
 
+import argparse
+import getpass
 import os
 import sqlite3
+import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 import cv2
 import numpy as np
 from flask import Flask, Response, jsonify, render_template, request, send_file
+from dotenv import dotenv_values, set_key
 
 import database
+import dss
 import enrollment
 import export
 import main
@@ -26,6 +31,8 @@ app = Flask(__name__)
 # Reject uploads bigger than 16 MB
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
 MAX_PHOTO_SIDE = 1600
+LOCAL_CAMERA_ID = "local"
+LOCAL_CAMERA_NAME = "Local webcam"
 
 # A Take Attendance session records for this long, then the server closes it on its own.
 SESSION_DURATION_SECONDS = 10 * 60
@@ -55,7 +62,7 @@ class ActiveSession:
 
 
 class CameraManager:
-    """Thread-safe webcam manager for live in-browser streaming and recognition.
+    """Share frames from the selected camera between the preview and recognizer.
 
     One reader thread pulls frames off the camera and keeps only the newest. The browser stream
     and the recognizer each take that newest frame, so neither waits for the other, any number of
@@ -69,7 +76,9 @@ class CameraManager:
     def __init__(self):
         self._cap = None
         self._lock = threading.Lock()
-        self._is_running = False
+        self._camera_id: str | None = None
+        self._camera_name: str | None = None
+        self._camera_error: str | None = None
         self._reader: threading.Thread | None = None
         self._recognizer: threading.Thread | None = None
         self._latest_frame: np.ndarray | None = None
@@ -78,53 +87,68 @@ class CameraManager:
         self._last_detections: list[tuple[str, tuple[int, int, int, int]]] = []
         self._resolution: tuple[int, int] | None = None
 
-    def start(self) -> bool:
+    def start(self, camera_id, open_capture) -> bool:
+        # Public start/stop calls are serialized by session_lock.
         with self._lock:
-            if self._is_running:
+            if self._cap is not None and self._camera_id == camera_id:
                 return True
-            cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-            if not cap.isOpened():
+        self.stop()
+        cap, name = open_capture()
+        frame = None
+        try:
+            if cap.isOpened():
+                ok, image = cap.read()
+                if ok and image is not None and image.size:
+                    frame = image
+        except cv2.error:
+            pass
+        finally:
+            if frame is None:
                 cap.release()
-                return False
-            # MJPG lets most USB webcams deliver 1280x720 at full frame rate over DirectShow; the
-            # default raw format often drops to a few frames per second at that size.
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, main.CAPTURE_WIDTH)
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, main.CAPTURE_HEIGHT)
-            self._resolution = (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
-            print(f"Camera opened at {self._resolution[0]}x{self._resolution[1]}")
+        if frame is None:
+            return False
 
+        with self._lock:
+            height, width = frame.shape[:2]
+            self._resolution = (width, height)
             self._cap = cap
-            self._is_running = True
-            self._latest_frame = None
+            self._camera_id, self._camera_name = camera_id, name
+            self._camera_error = None
+            self._latest_frame = frame
+            self._frame_seq += 1
             self._reader = threading.Thread(target=self._read_loop, args=(cap,), daemon=True)
             self._reader.start()
             return True
 
     def stop(self) -> None:
         with self._lock:
-            self._is_running = False
             self._session = None  # tells the recognizer thread to finish
             self._last_detections = []
-            reader, recognizer, cap = self._reader, self._recognizer, self._cap
+            reader, recognizer = self._reader, self._recognizer
             self._reader = self._recognizer = self._cap = None
+            self._camera_id = self._camera_name = self._camera_error = None
+            self._resolution = None
             self._latest_frame = None
 
-        # Wait for the threads outside the lock (they take it to publish results), and only release
-        # the camera once the reader has stopped using it.
+        # The reader releases its own capture after its last read, even if the join times out.
         for thread in (reader, recognizer):
             if thread is not None and thread is not threading.current_thread():
-                thread.join(timeout=5)
-        if cap is not None:
-            cap.release()
+                thread.join(timeout=dss.READ_TIMEOUT_MS / 1000 + 1 if thread is reader else 5)
 
     def is_running(self) -> bool:
         with self._lock:
-            return self._is_running
+            return self._cap is not None
 
-    def get_resolution(self) -> tuple[int, int] | None:
+    def status(self) -> dict:
         with self._lock:
-            return self._resolution if self._is_running else None
+            resolution = self._resolution
+            return {
+                "running": self._cap is not None,
+                "camera_id": self._camera_id,
+                "camera_name": self._camera_name,
+                "resolution": f"{resolution[0]}x{resolution[1]}" if resolution else None,
+                "error": self._camera_error,
+            }
 
     def begin_session(self, session: ActiveSession) -> None:
         with self._lock:
@@ -137,12 +161,11 @@ class CameraManager:
         with self._lock:
             return self._session
 
-    def capture_single_frame(self) -> np.ndarray | None:
+    def capture_single_frame(self, camera_id: str | None = None) -> np.ndarray | None:
         with self._lock:
-            if self._latest_frame is not None:
+            if self._latest_frame is not None and (camera_id is None or camera_id == self._camera_id):
                 return self._latest_frame.copy()
-        # Fallback to standalone capture if stream not running
-        return recognition.capture_frame_from_webcam()
+        return None
 
     def get_jpeg_frame(self, after_seq: int) -> tuple[int, bytes | None]:
         """Return (seq, jpeg) for the newest frame with the current boxes drawn on it, or
@@ -160,17 +183,29 @@ class CameraManager:
         return seq, (jpeg.tobytes() if ok else None)
 
     def _read_loop(self, cap) -> None:
-        while True:
-            with self._lock:
-                if self._cap is not cap:
+        try:
+            while True:
+                with self._lock:
+                    if self._cap is not cap:
+                        return
+                ok, frame = cap.read()
+                if not ok or frame is None or not frame.size:
                     return
-            ok, frame = cap.read()
-            if not ok or frame is None:
-                time.sleep(0.05)
-                continue
+                with self._lock:
+                    if self._cap is not cap:
+                        return
+                    self._latest_frame = frame
+                    self._frame_seq += 1
+        except cv2.error:
+            pass
+        finally:
+            cap.release()
             with self._lock:
-                self._latest_frame = frame
-                self._frame_seq += 1
+                if self._cap is cap:
+                    self._cap = self._latest_frame = None
+                    self._resolution = None
+                    self._last_detections = []
+                    self._camera_error = "The camera stopped sending video."
 
     def _recognize_loop(self, session: ActiveSession) -> None:
         """Recognize faces on the newest frame, over and over, until this session ends.
@@ -186,6 +221,7 @@ class CameraManager:
         confirmed: set[int] = set()
         done_seq = -1
         pass_number = 0
+        detector = recognition.LiveFaceDetector()
 
         while True:
             with self._lock:
@@ -197,7 +233,7 @@ class CameraManager:
                 continue
             done_seq = seq
 
-            detections = main.recognize_frame(frame, session.encodings, pool=get_encoder_pool())
+            detections = main.recognize_frame(frame, session.encodings, pool=get_encoder_pool(), detector=detector)
             pass_number += 1
             labelled = []
             for d in detections:
@@ -273,6 +309,40 @@ def _no_session_error():
     return jsonify({"error": "No attendance session is running. Choose a course and click Take Attendance first."}), 409
 
 
+def _open_local_camera():
+    cap = recognition.open_webcam()
+    if cap.isOpened():
+        # Request MJPG and a larger frame on USB webcams. Network streams set their own format.
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, main.CAPTURE_WIDTH)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, main.CAPTURE_HEIGHT)
+    return cap, LOCAL_CAMERA_NAME
+
+
+def _start_camera(camera_id):
+    if not isinstance(camera_id, str):
+        return jsonify({"error": "Choose a camera from the list."}), 400
+    client = app.config.get("DSS_CLIENT")
+    if camera_id == LOCAL_CAMERA_ID:
+        open_capture = _open_local_camera
+    elif camera_id.startswith("dss:") and client is not None:
+        def open_capture():
+            return client.open_camera(camera_id.removeprefix("dss:"))
+    else:
+        return jsonify({"error": "Choose an available camera from the list."}), 400
+
+    try:
+        if camera_manager.start(camera_id, open_capture):
+            return None
+    except dss.DSSChannelUnavailable as error:
+        return jsonify({"error": str(error)}), 404
+    except dss.DSSError as error:
+        return jsonify({"error": str(error)}), 503
+    except cv2.error:
+        pass
+    return jsonify({"error": "Could not read video from the selected camera. Check its connection and try again."}), 503
+
+
 def _read_uploaded_photo():
     """Decode an uploaded image file into a BGR numpy array, resized if needed."""
     file = request.files.get("photo")
@@ -294,7 +364,7 @@ def _read_uploaded_photo():
 
 @app.route("/")
 def dashboard():
-    return render_template("dashboard.html")
+    return render_template("dashboard.html", dss_enabled=app.config.get("DSS_CLIENT") is not None)
 
 
 # ------------------------------------------------------------------ Live Stream
@@ -306,7 +376,7 @@ def _gen_frames():
             placeholder = np.zeros((360, 640, 3), dtype=np.uint8)
             cv2.putText(
                 placeholder,
-                "Camera Inactive - Click 'Start Live Stream'",
+                "Camera inactive",
                 (50, 185),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
@@ -328,31 +398,54 @@ def _gen_frames():
 
 @app.route("/video_feed")
 def video_feed():
-    return Response(_gen_frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    return Response(
+        _gen_frames(), mimetype="multipart/x-mixed-replace; boundary=frame",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.route("/api/cameras")
+def api_cameras():
+    cameras = [{"id": LOCAL_CAMERA_ID, "name": LOCAL_CAMERA_NAME}]
+    client = app.config.get("DSS_CLIENT")
+    if client is not None:
+        try:
+            cameras.extend(
+                {"id": f"dss:{channel_id}", "name": name}
+                for channel_id, name in client.list_channels().items()
+            )
+        except dss.DSSError as error:
+            return jsonify({"error": str(error)}), 503
+    return jsonify(cameras)
 
 
 @app.route("/api/camera/start", methods=["POST"])
 def api_camera_start():
     """Start a preview stream (no recognition) so the teacher can check the camera angle."""
-    return jsonify({"running": camera_manager.start()})
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Choose a camera from the list."}), 400
+    with session_lock:
+        if camera_manager.get_session() is not None:
+            return jsonify({"error": "End the attendance session before changing cameras."}), 409
+        error = _start_camera(data.get("camera_id", LOCAL_CAMERA_ID))
+        if error is not None:
+            return error
+        return jsonify(camera_manager.status())
 
 
 @app.route("/api/camera/stop", methods=["POST"])
 def api_camera_stop():
-    if camera_manager.get_session() is not None:
-        return jsonify({"error": "An attendance session is running. Click End Session instead."}), 409
-    camera_manager.stop()
-    return jsonify({"running": False})
+    with session_lock:
+        if camera_manager.get_session() is not None:
+            return jsonify({"error": "An attendance session is running. Click End Session instead."}), 409
+        camera_manager.stop()
+        return jsonify(camera_manager.status())
 
 
 @app.route("/api/camera/status")
 def api_camera_status():
-    resolution = camera_manager.get_resolution()
-    return jsonify({
-        "running": camera_manager.is_running(),
-        # What the camera actually delivers: below 1280x720, distant faces get too small to detect.
-        "resolution": f"{resolution[0]}x{resolution[1]}" if resolution else None,
-    })
+    return jsonify(camera_manager.status())
 
 
 # ------------------------------------------------------------------ Courses
@@ -419,6 +512,8 @@ def api_session_start():
     """
     global _session_timer
     data = request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "Please choose a course and camera."}), 400
     try:
         course_id = int(data.get("course_id"))
     except (TypeError, ValueError):
@@ -435,17 +530,23 @@ def api_session_start():
         if not roster:
             return jsonify({"error": f"No students are assigned to {course[1]} yet. Add them in the Courses tab."}), 400
 
-        # Open the camera before creating the session, so a busy webcam doesn't leave an empty session.
-        if not camera_manager.start():
-            return jsonify({"error": "Could not access the webcam. Make sure no other app is using it."}), 503
+        encodings = database.get_course_face_encodings(course_id)
+        # Require an actual frame from the selected camera before recording a session.
+        error = _start_camera(data.get("camera_id", LOCAL_CAMERA_ID))
+        if error is not None:
+            return error
 
-        session_id = database.create_session(course_id)
+        try:
+            session_id = database.create_session(course_id)
+        except Exception:
+            camera_manager.stop()
+            raise
         started_at = database.get_session(session_id)[3]
         ends_at = datetime.fromisoformat(started_at) + timedelta(seconds=SESSION_DURATION_SECONDS)
         camera_manager.begin_session(
             ActiveSession(
                 session_id, course_id, course[1], course[2], started_at, ends_at, roster,
-                database.get_course_face_encodings(course_id),
+                encodings,
             )
         )
 
@@ -551,6 +652,7 @@ def _current_session_json():
         "seconds_left": max(0, round((session.ends_at - datetime.now()).total_seconds())),
         "duration_seconds": SESSION_DURATION_SECONDS,
         "roster_size": len(session.roster),
+        "camera": camera_manager.status(),
         "present": [{"student_id": sid, "name": name, "timestamp": ts} for sid, name, ts, _ in present],
     })
 
@@ -577,7 +679,9 @@ def api_enroll():
     if not name:
         return jsonify({"student_id": None, "error": "Please provide a student name."}), 400
 
-    frame = camera_manager.capture_single_frame()
+    frame = camera_manager.capture_single_frame(LOCAL_CAMERA_ID)
+    if frame is None:
+        frame = recognition.capture_frame_from_webcam()
     if frame is None:
         return jsonify({"student_id": None, "error": "Could not access the webcam."}), 503
 
@@ -610,9 +714,12 @@ def api_attendance_capture():
 
     frame = camera_manager.capture_single_frame()
     if frame is None:
-        return jsonify({"error": "Could not access the webcam."}), 503
+        return jsonify({"error": "The session camera has no live frame."}), 503
 
-    detections = main.process_frame(frame, session.encodings, session_id=session.session_id, pool=get_encoder_pool())
+    detections = main.process_frame(
+        frame, session.encodings, session_id=session.session_id, pool=get_encoder_pool(),
+        detector=recognition.LiveFaceDetector(),
+    )
     return jsonify([{"name": name, "box": list(box), "session": session.course_code} for name, box in detections])
 
 
@@ -653,16 +760,59 @@ def api_attendance_export():
     return send_file(path, as_attachment=True, download_name=f"attendance_{session or 'all'}.csv")
 
 
+def _configure_dss(settings, dotenv_path: Path, interactive: bool) -> dss.DSSClient:
+    client = dss.DSSClient.from_settings(settings, settings.get("DSS_PASSWORD") or "")
+    if interactive:
+        try:
+            client.check_https()
+        except dss.DSSCertificateError:
+            if client.ca_bundle or client.cert_sha256:
+                raise
+            fingerprint = client.presented_certificate_sha256()
+            print(f"DSS presented this SHA-256 certificate fingerprint:\n{fingerprint.upper()}")
+            print("Compare it with the fingerprint from your teacher or IT before accepting it.")
+            choice = input("Type r to use for this run, s to save in .env, or Enter to cancel: ").strip().lower()
+            if choice not in {"r", "s"}:
+                raise dss.DSSError("DSS certificate confirmation canceled.")
+            client = replace(client, cert_sha256=fingerprint)
+            client.check_https()
+            if choice == "s":
+                try:
+                    set_key(dotenv_path, "DSS_CERT_SHA256", fingerprint, quote_mode="never")
+                except OSError:
+                    print("Could not save the certificate fingerprint. It will be used for this run.")
+                else:
+                    print("Certificate fingerprint saved in .env.")
+
+    if not client.password and not interactive:
+        raise dss.DSSError("Start DSS in a terminal or set DSS_PASSWORD in the server environment.")
+    password = client.password or getpass.getpass("DSS password: ")
+    if not password:
+        raise dss.DSSError("A DSS password is required to enable network cameras.")
+    return replace(client, password=password)
+
+
 def run() -> None:
+    parser = argparse.ArgumentParser(description="Run the local attendance dashboard.")
+    parser.add_argument("--dss", action="store_true", help="enable DSS cameras and prompt for the password if needed")
+    parser.add_argument("--port", type=int, default=5000, help="local dashboard port")
+    args = parser.parse_args()
+    dotenv_path = Path(__file__).resolve().parent.parent / ".env"
+    settings = dotenv_values(dotenv_path, interpolate=False)
+    settings.update({key: value for key, value in os.environ.items() if key.startswith("DSS_")})
+    password = settings.get("DSS_PASSWORD")
+    if args.dss or password:
+        try:
+            app.config["DSS_CLIENT"] = _configure_dss(settings, dotenv_path, sys.stdin.isatty())
+        except (dss.DSSError, EOFError) as error:
+            raise SystemExit(str(error) or "The DSS password could not be read.") from None
+
     database.init_db()
     # The camera stops with the server, so any session still marked open is a leftover.
     database.close_all_open_sessions()
     # Start the face-encoding workers now, so the first session doesn't wait for them to load.
-    # In debug mode Flask runs this script twice (a file watcher, then the real server with
-    # WERKZEUG_RUN_MAIN set); only the real server needs workers.
-    if os.environ.get("WERKZEUG_RUN_MAIN") == "true":
-        recognition.warm_up_encoder_pool(get_encoder_pool(), recognition.default_encoder_workers())
-    app.run(debug=True)
+    recognition.warm_up_encoder_pool(get_encoder_pool(), recognition.default_encoder_workers())
+    app.run(host="127.0.0.1", port=args.port, debug=False, load_dotenv=False)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import Mock, patch
 import numpy as np
 
 # Ensure src/ is on sys.path
@@ -115,6 +116,26 @@ class TestRecognition(unittest.TestCase):
         """Verify match_face returns None when no students are enrolled."""
         matched_id = recognition.match_face(self.encoding1.tobytes(), [])
         self.assertIsNone(matched_id)
+
+    def test_live_detector_loads_bundled_model(self):
+        detector = recognition.LiveFaceDetector()
+        self.assertEqual(detector(np.zeros((320, 512, 3), dtype=np.uint8)), [])
+        self.assertIsNotNone(detector._detector)
+
+    def test_live_detector_uses_camera_dimensions_and_clips_boxes(self):
+        model = Mock()
+        model.detect.return_value = (1, np.array([
+            [-4, 10, 30, 40],
+            [250, 15, 15, 25],  # Outside the original frame
+        ], dtype=np.float32))
+        image = np.zeros((120, 160, 3), dtype=np.uint8)
+        with patch.object(recognition.cv2, "FaceDetectorYN") as factory:
+            factory.create.return_value = model
+            detector = recognition.LiveFaceDetector()
+
+        self.assertEqual(detector(image), [(10, 26, 50, 0)])
+        self.assertEqual(detector(image), [(10, 26, 50, 0)])
+        model.setInputSize.assert_called_once_with((160, 120))
 
 
 if __name__ == "__main__":

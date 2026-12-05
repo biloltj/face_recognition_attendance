@@ -123,6 +123,20 @@ face_recognition_attendance/
 
 ---
 
+## Classroom camera through Dahua DSS
+
+Run the dashboard on the computer that can reach the classroom camera:
+
+```sh
+python src/webapp.py --dss
+```
+
+The dashboard uses the same private `.env` settings as the DSS preview script: `BASE_URL` (HTTPS) and `USERNAME`, plus `USE_PUBLIC_MEDIA_ADDRESS`, `PUBLIC_IP`, and `PUBLIC_PORT` when the media server needs an address override. The terminal prompts for the DSS password. A server-managed environment can supply `DSS_PASSWORD` instead. Keep the settings outside Git. For a private certificate authority, set `DSS_CA_BUNDLE` to its certificate bundle file. If the preview script requires an alternate media address index, set `DSS_ADDRESS_INDEX` to the same zero-based index (default `0`).
+
+If the DSS server has its own certificate and the certificate bundle cannot verify it, obtain the DSS server certificate's SHA-256 fingerprint from your administrator and set `DSS_CERT_SHA256` in `.env` instead of `DSS_CA_BUNDLE`. The dashboard accepts only that certificate for DSS HTTPS requests. If the certificate changes, verify the new fingerprint with the administrator before updating it.
+
+Open `http://127.0.0.1:5000`, click **Load DSS cameras**, choose a camera, and click **Preview Camera**. Select a course with enrolled students and click **Take Attendance** to record from that camera. Review the session in **Session Results** after it ends. For a webcam-only run, start `python src/webapp.py` and leave **Local webcam** selected.
+
 ## ✅ Status
 
 | Sprint | Goal | Status |

@@ -11,14 +11,61 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import sys
 from concurrent.futures import Executor, ProcessPoolExecutor
+from pathlib import Path
 
 import cv2
 import face_recognition
 import numpy as np
 
 ENCODING_DTYPE = np.float64  # face_recognition always returns float64 arrays of length 128
+_YUNET_MODEL = Path(__file__).resolve().parent / "models" / "face_detection_yunet_2023mar.onnx"
+
+
+class LiveFaceDetector:
+    """Find faces at camera resolution with OpenCV YuNet before dlib encodes them."""
+
+    def __init__(self):
+        self._input_size = (320, 320)
+        try:
+            self._detector = cv2.FaceDetectorYN.create(
+                str(_YUNET_MODEL), "", self._input_size, 0.75, 0.3, 500,
+            )
+        except (AttributeError, cv2.error):
+            self._use_hog()
+
+    def _use_hog(self) -> None:
+        self._detector = None
+        logging.getLogger(__name__).warning("YuNet is unavailable. Using the original face detector.")
+
+    def __call__(self, image: np.ndarray) -> list[tuple[int, int, int, int]]:
+        if self._detector is not None:
+            height, width = image.shape[:2]
+            try:
+                if self._input_size != (width, height):
+                    self._detector.setInputSize((width, height))
+                    self._input_size = (width, height)
+                _, faces = self._detector.detect(image)
+            except cv2.error:
+                self._use_hog()
+            else:
+                locations = []
+                if faces is not None:
+                    for x, y, box_width, box_height in faces[:, :4]:
+                        top, left = max(0, round(y)), max(0, round(x))
+                        right, bottom = min(width, round(x + box_width)), min(height, round(y + box_height))
+                        if right > left and bottom > top:
+                            locations.append((top, right, bottom, left))
+                return locations
+        return face_recognition.face_locations(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+
+
+def open_webcam(camera_index: int = 0) -> cv2.VideoCapture:
+    backend = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
+    return cv2.VideoCapture(camera_index, backend)
 
 
 def capture_frame_from_webcam(camera_index: int = 0) -> np.ndarray | None:
@@ -26,7 +73,7 @@ def capture_frame_from_webcam(camera_index: int = 0) -> np.ndarray | None:
 
     Returns None if the camera can't be opened or a frame can't be read.
     """
-    cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+    cap = open_webcam(camera_index)
     if not cap.isOpened():
         cap.release()
         return None
@@ -51,7 +98,7 @@ def frames_from_webcam(camera_index: int = 0, width: int | None = None, height: 
     the camera still have enough detail to recognize. The camera may not honor the exact values;
     OpenCV falls back to the closest resolution it supports.
     """
-    cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
+    cap = open_webcam(camera_index)
     if not cap.isOpened():
         cap.release()
         return
@@ -171,7 +218,8 @@ def _encode_faces_in_parallel(
 
 
 def get_all_face_encodings(
-    image: np.ndarray, resize_factor: float = 1.0, cnn_fallback: bool = False, pool: Executor | None = None
+    image: np.ndarray, resize_factor: float = 1.0, cnn_fallback: bool = False, pool: Executor | None = None,
+    *, detector: LiveFaceDetector | None = None,
 ) -> list[tuple[bytes, tuple[int, int, int, int]]]:
     """Like get_face_encoding, but finds and encodes every face in the image — for recognizing
     multiple students (e.g. a group, or a whole classroom) in a single frame.
@@ -189,16 +237,22 @@ def get_all_face_encodings(
     `cnn_fallback` works the same as in get_face_encoding — only use it for a single uploaded
     photo, never per-frame in a live loop.
 
-    `pool` (from create_encoder_pool) encodes the faces in parallel; without it they are encoded
-    one after another. The results are the same either way.
+    `pool` (from create_encoder_pool) encodes the faces in parallel. `detector` lets live camera
+    callers reuse a faster face detector while using the same encodings and matching rules.
     """
     small_image = image
     if resize_factor != 1.0:
         small_image = cv2.resize(image, (0, 0), fx=resize_factor, fy=resize_factor)
 
-    small_rgb = cv2.cvtColor(small_image, cv2.COLOR_BGR2RGB)
-    small_face_locations = face_recognition.face_locations(small_rgb)
+    small_rgb = None
+    if detector is None:
+        small_rgb = cv2.cvtColor(small_image, cv2.COLOR_BGR2RGB)
+        small_face_locations = face_recognition.face_locations(small_rgb)
+    else:
+        small_face_locations = detector(small_image)
     if not small_face_locations and cnn_fallback:
+        if small_rgb is None:
+            small_rgb = cv2.cvtColor(small_image, cv2.COLOR_BGR2RGB)
         small_face_locations = face_recognition.face_locations(small_rgb, model="cnn")
     if not small_face_locations:
         return []
@@ -209,7 +263,10 @@ def get_all_face_encodings(
         for top, right, bottom, left in small_face_locations
     ]
 
-    original_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    if resize_factor == 1.0 and small_rgb is not None:
+        original_rgb = small_rgb
+    else:
+        original_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     if pool is not None and len(original_locations) > 1:
         encodings = _encode_faces_in_parallel(original_rgb, original_locations, pool)
     else:

@@ -21,10 +21,7 @@ CAPTURE_HEIGHT = 720
 
 # Recognition is the slow step in this pipeline, but it runs on a background thread (see
 # RecognitionWorker below, and the session recognizer in webapp.py), so the video never waits for it.
-# That lets detection run on the full frame: the face detector can't find faces smaller than about
-# 40 px, and at 1280x720 a face 2 m from a typical webcam is only ~70 px — halving the frame (the
-# old 0.5 setting) shrank it to ~35 px, so anyone past about 1.5 m was never found at all.
-# Full resolution finds faces out to roughly 3.5 m, at ~0.65 s per pass on a laptop CPU.
+# Keep the full frame so faces far from a classroom camera retain their original pixel detail.
 RECOGNITION_RESIZE_FACTOR = 1.0
 
 
@@ -51,7 +48,8 @@ def draw_detections(frame, detections: list[tuple[str, tuple[int, int, int, int]
 
 
 def recognize_frame(
-    frame, students: list[tuple[int, str, bytes]], cnn_fallback: bool = False, pool=None
+    frame, students: list[tuple[int, str, bytes]], cnn_fallback: bool = False, pool=None, *,
+    detector: recognition.LiveFaceDetector | None = None,
 ) -> list[Recognition]:
     """Find every face in one frame and match each against `students`, without logging anything.
     Faces that match nobody come back with student_id None and the label "Unknown".
@@ -63,7 +61,7 @@ def recognize_frame(
     names = {sid: name for sid, name, _ in students}
     results = []
     faces = recognition.get_all_face_encodings(
-        frame, resize_factor=RECOGNITION_RESIZE_FACTOR, cnn_fallback=cnn_fallback, pool=pool
+        frame, resize_factor=RECOGNITION_RESIZE_FACTOR, cnn_fallback=cnn_fallback, pool=pool, detector=detector,
     )
     for encoding, location in faces:
         student_id, distance = recognition.match_face_with_distance(encoding, students)
@@ -79,6 +77,8 @@ def process_frame(
     session_name: str = "General",
     session_id: int | None = None,
     pool=None,
+    *,
+    detector: recognition.LiveFaceDetector | None = None,
 ) -> list[tuple[str, tuple[int, int, int, int]]]:
     """Recognize every face in one frame (see recognize_frame) and return (label, face_location)
     for each. Returns an empty list if no faces are found.
@@ -87,7 +87,7 @@ def process_frame(
     `session_id` when one is given (at most once per student per session, with the match distance
     as confidence), otherwise into the legacy named `session_name`.
     """
-    detections = recognize_frame(frame, students, cnn_fallback=cnn_fallback, pool=pool)
+    detections = recognize_frame(frame, students, cnn_fallback=cnn_fallback, pool=pool, detector=detector)
     for d in detections:
         if d.student_id is None:
             continue

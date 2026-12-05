@@ -68,27 +68,34 @@ let sessionPollTimer = null;
 let countdownTimer = null;
 let sessionDeadline = 0; // local Date.now() value at which the running session ends
 let endingByTeacher = false; // true while our own End Session request is in flight
+let cameraStatus = { running: false };
+let cameraRequestPending = false;
+let cameraDiscoveryError = "";
 
-function updateCameraBadge(isRunning) {
+function updateCameraBadge(status = cameraStatus) {
+  cameraStatus = status;
   const dot = document.getElementById("camera-status-dot");
   const text = document.getElementById("badge-camera-status");
-  const btnStart = document.getElementById("btn-start-stream");
-  const btnStop = document.getElementById("btn-stop-stream");
-
-  if (isRunning) {
+  if (status.running) {
     dot.classList.add("active");
     text.textContent = currentSession ? "Taking Attendance" : "Preview Active";
   } else {
     dot.classList.remove("active");
-    text.textContent = "Camera Inactive";
+    text.textContent = status.error ? "Camera Disconnected" : "Camera Inactive";
   }
-  // While a session runs, the camera belongs to it: use End Session to stop.
-  btnStart.disabled = isRunning || currentSession !== null;
-  btnStop.disabled = !isRunning || currentSession !== null;
+  document.getElementById("camera-feedback").textContent = status.error || cameraDiscoveryError || (
+    status.running ? [status.camera_name, status.resolution].filter(Boolean).join(" · ") : ""
+  );
+  const isSelected = status.running && status.camera_id === cameraSelect.value;
+  btnStartStream.disabled = cameraRequestPending || isSelected || currentSession !== null;
+  btnStopStream.disabled = cameraRequestPending || !status.running || currentSession !== null;
+  btnSingleCapture.disabled = !status.running || currentSession === null;
 }
 
 // ------------------------------------------------------------------ Attendance Sessions
 const courseSelect = document.getElementById("course-select");
+const cameraSelect = document.getElementById("camera-select");
+const btnLoadDss = document.getElementById("btn-load-dss");
 const btnTakeAttendance = document.getElementById("btn-take-attendance");
 const btnEndSession = document.getElementById("btn-end-session");
 const sessionInfo = document.getElementById("session-info");
@@ -118,7 +125,7 @@ function renderSession(session) {
       `Time is up: ${previous.course_code} session ended with ${previous.present.length} of ${previous.roster_size} present`,
       "success"
     );
-    updateCameraBadge(false);
+    updateCameraBadge({ running: false });
     loadSessions();
     loadAttendanceRecords();
     loadSessionHistory();
@@ -139,7 +146,16 @@ function renderSession(session) {
   btnTakeAttendance.disabled = active;
   btnEndSession.disabled = !active;
   courseSelect.disabled = active;
-  btnSingleCapture.disabled = !active;
+  cameraSelect.disabled = active;
+  if (active && session.camera) {
+    if (session.camera.camera_id) {
+      if (!Array.from(cameraSelect.options).some((option) => option.value === session.camera.camera_id)) {
+        cameraSelect.add(new Option(session.camera.camera_name, session.camera.camera_id));
+      }
+      cameraSelect.value = session.camera.camera_id;
+    }
+    updateCameraBadge(session.camera);
+  }
   btnRecognizePhoto.disabled = !active || !attendancePhotoFile.files[0];
 
   sessionPresent.innerHTML = "";
@@ -185,18 +201,23 @@ btnTakeAttendance.addEventListener("click", async () => {
   }
 
   btnTakeAttendance.disabled = true;
+  cameraRequestPending = true;
+  updateCameraBadge();
   try {
     const session = await apiRequest("/api/sessions/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ course_id: Number(courseSelect.value) }),
+      body: JSON.stringify({ course_id: Number(courseSelect.value), camera_id: cameraSelect.value }),
     });
     renderSession(session);
-    updateCameraBadge(true);
     videoStream.src = `/video_feed?t=${Date.now()}`;
     showToast(`Taking attendance for ${session.course_code}`, "success");
   } catch (e) {
     btnTakeAttendance.disabled = false;
+    await checkCameraStatus();
+  } finally {
+    cameraRequestPending = false;
+    updateCameraBadge();
   }
 });
 
@@ -206,7 +227,7 @@ btnEndSession.addEventListener("click", async () => {
   try {
     const res = await apiRequest("/api/sessions/stop", { method: "POST" });
     renderSession({ active: false });
-    updateCameraBadge(false);
+    updateCameraBadge({ running: false });
     showToast(`Session ended: ${res.present_count} of ${res.roster_size} students present`, "success");
     loadSessions();
     loadAttendanceRecords();
@@ -479,31 +500,55 @@ const videoStream = document.getElementById("video-stream");
 
 async function checkCameraStatus() {
   try {
-    const status = await apiRequest("/api/camera/status");
-    updateCameraBadge(status.running);
+    updateCameraBadge(await apiRequest("/api/camera/status"));
   } catch (e) {}
 }
 
-btnStartStream.addEventListener("click", async () => {
+cameraSelect.addEventListener("change", () => updateCameraBadge());
+
+btnLoadDss?.addEventListener("click", async () => {
+  btnLoadDss.disabled = true;
+  cameraDiscoveryError = "";
+  updateCameraBadge();
   try {
-    btnStartStream.disabled = true;
-    const res = await apiRequest("/api/camera/start", { method: "POST" });
-    updateCameraBadge(res.running);
-    if (res.running) {
-      videoStream.src = `/video_feed?t=${Date.now()}`;
-      showToast("Camera preview started", "success");
-    } else {
-      showToast("Could not access webcam. Ensure no other app is using it.", "error");
-    }
+    const cameras = await apiRequest("/api/cameras");
+    const selected = cameraSelect.value;
+    cameraSelect.replaceChildren(...cameras.map((camera) => new Option(camera.name, camera.id)));
+    if (cameras.some((camera) => camera.id === selected)) cameraSelect.value = selected;
+    updateCameraBadge();
+    if (cameras.length === 1) showToast("DSS returned no available camera channels.", "info");
   } catch (e) {
-    btnStartStream.disabled = false;
+    cameraDiscoveryError = e.message;
+    updateCameraBadge();
+  } finally {
+    btnLoadDss.disabled = false;
+  }
+});
+
+btnStartStream.addEventListener("click", async () => {
+  cameraRequestPending = true;
+  btnTakeAttendance.disabled = true;
+  updateCameraBadge();
+  try {
+    const status = await apiRequest("/api/camera/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ camera_id: cameraSelect.value }),
+    });
+    updateCameraBadge(status);
+    videoStream.src = `/video_feed?t=${Date.now()}`;
+  } catch (e) {
+    await checkCameraStatus();
+  } finally {
+    cameraRequestPending = false;
+    btnTakeAttendance.disabled = currentSession !== null;
+    updateCameraBadge();
   }
 });
 
 btnStopStream.addEventListener("click", async () => {
   try {
-    await apiRequest("/api/camera/stop", { method: "POST" });
-    updateCameraBadge(false);
+    updateCameraBadge(await apiRequest("/api/camera/stop", { method: "POST" }));
     showToast("Camera preview stopped", "info");
   } catch (e) {}
 });
@@ -527,7 +572,7 @@ btnSingleCapture.addEventListener("click", async () => {
   } catch (e) {
     liveDetectionStatus.textContent = "";
   } finally {
-    btnSingleCapture.disabled = currentSession === null;
+    btnSingleCapture.disabled = currentSession === null || !cameraStatus.running;
   }
 });
 
@@ -795,6 +840,9 @@ window.addEventListener("DOMContentLoaded", () => {
   loadSessions();
   loadCourses();
   loadCurrentSession().then(checkCameraStatus);
+  setInterval(() => {
+    if (!currentSession && !cameraRequestPending && cameraStatus.running) checkCameraStatus();
+  }, 3000);
   loadStudentsRoster();
   loadAttendanceRecords();
 });

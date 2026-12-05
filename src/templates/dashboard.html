@@ -57,6 +57,13 @@
             <select id="course-select">
               <option value="">Loading courses...</option>
             </select>
+            <label for="camera-select"><strong>Camera:</strong></label>
+            <select id="camera-select">
+              <option value="local">Local webcam</option>
+            </select>
+            {% if dss_enabled %}
+            <button id="btn-load-dss" type="button" class="btn btn-secondary">Load DSS cameras</button>
+            {% endif %}
             <button id="btn-take-attendance" class="btn btn-primary">▶ Take Attendance</button>
             <button id="btn-end-session" class="btn btn-danger" disabled>■ End Session</button>
           </div>
@@ -73,7 +80,7 @@
         <!-- Live Video Stream Area -->
         <div class="card stream-card">
           <div class="card-header">
-            <h3>Webcam Attendance Stream</h3>
+            <h3>Attendance Camera</h3>
             <div class="stream-actions">
               <button id="btn-start-stream" class="btn btn-secondary">Preview Camera</button>
               <button id="btn-stop-stream" class="btn btn-outline" disabled>Stop Preview</button>
@@ -81,13 +88,14 @@
           </div>
 
           <div class="stream-wrapper">
-            <img id="video-stream" src="/video_feed" alt="Live Webcam Feed">
+            <img id="video-stream" src="/video_feed" alt="Live attendance camera feed">
           </div>
 
           <div class="stream-toolbar">
             <span class="hint">Preview only shows the camera. Students are recognized while a session is running.</span>
             <button id="btn-single-capture" class="btn btn-accent" disabled>📸 Take Snapshot Attendance</button>
           </div>
+          <div id="camera-feedback" class="status-text" aria-live="polite"></div>
           <div id="live-detection-status" class="status-text"></div>
         </div>
 
